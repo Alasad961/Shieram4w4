@@ -1,0 +1,968 @@
+```react
+import React, {
+  createContext,
+  useContext,
+  useState,
+  useEffect,
+  useReducer,
+  useMemo,
+  useCallback,
+  useId,
+  ReactNode,
+} from 'react';
+import {
+  Pin,
+  Archive,
+  Trash2,
+  Edit3,
+  Plus,
+  Sun,
+  Moon,
+  Check,
+  X,
+  StickyNote,
+  Search,
+  RotateCcw,
+} from 'lucide-react';
+
+// ============================================================================
+// 1. TYPES & INTERFACES
+// ============================================================================
+
+export type Theme = 'light' | 'dark';
+export type NoteView = 'all' | 'pinned' | 'archived';
+
+export interface Note {
+  id: string;
+  title: string;
+  content: string;
+  pinned: boolean;
+  archived: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+type NotesAction =
+  | { type: 'ADD_NOTE'; payload: { title: string; content: string; pinned?: boolean } }
+  | { type: 'UPDATE_NOTE'; payload: { id: string; title: string; content: string } }
+  | { type: 'REMOVE_NOTE'; payload: { id: string } }
+  | { type: 'TOGGLE_PIN'; payload: { id: string } }
+  | { type: 'TOGGLE_ARCHIVE'; payload: { id: string } };
+
+// ============================================================================
+// 2. CUSTOM HOOK: useLocalStorage (Lazy Initializer, JSON, try/catch, Versioned Key)
+// ============================================================================
+
+function useLocalStorage<T>(key: string, initialValue: T | (() => T)) {
+  const [storedValue, setStoredValue] = useState<T>(() => {
+    try {
+      const item = window.localStorage.getItem(key);
+      if (item !== null) {
+        return JSON.parse(item) as T;
+      }
+    } catch (error) {
+      console.warn(`Error reading localStorage key "${key}":`, error);
+    }
+    return initialValue instanceof Function ? initialValue() : initialValue;
+  });
+
+  const setValue = useCallback(
+    (value: T | ((prev: T) => T)) => {
+      setStoredValue((prev) => {
+        const valueToStore = value instanceof Function ? value(prev) : value;
+        try {
+          window.localStorage.setItem(key, JSON.stringify(valueToStore));
+        } catch (error) {
+          console.warn(`Error writing localStorage key "${key}":`, error);
+        }
+        return valueToStore;
+      });
+    },
+    [key]
+  );
+
+  return [storedValue, setValue] as const;
+}
+
+// ============================================================================
+// 3. THEME CONTEXT & PROVIDER (Prevents FOUC, Memoized Value, Strict Hook)
+// ============================================================================
+
+interface ThemeContextValue {
+  theme: Theme;
+  toggleTheme: () => void;
+  setTheme: (theme: Theme) => void;
+}
+
+const ThemeContext = createContext<ThemeContextValue | undefined>(undefined);
+
+function ThemeProvider({ children }: { children: ReactNode }) {
+  const [theme, setTheme] = useLocalStorage<Theme>('notes-app:theme:v1', () => {
+    if (typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+      return 'dark';
+    }
+    return 'light';
+  });
+
+  // Sync the 'dark' class on <html> and prevent flash of wrong theme
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+      root.style.colorScheme = 'dark';
+    } else {
+      root.classList.remove('dark');
+      root.style.colorScheme = 'light';
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, [setTheme]);
+
+  const value = useMemo(
+    () => ({
+      theme,
+      toggleTheme,
+      setTheme,
+    }),
+    [theme, toggleTheme, setTheme]
+  );
+
+  return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
+}
+
+function useTheme(): ThemeContextValue {
+  const context = useContext(ThemeContext);
+  if (!context) {
+    throw new Error('useTheme must be used within a ThemeProvider');
+  }
+  return context;
+}
+
+// ============================================================================
+// 4. NOTES PROVIDER (Typed Reducer + Split State & Dispatch Contexts + useNotes)
+// ============================================================================
+
+const INITIAL_SAMPLE_NOTES: Note[] = [
+  {
+    id: 'note-welcome-1',
+    title: 'Architecture & State Design',
+    content:
+      'State and Dispatch are split into separate contexts so dispatch-only components (like the NoteEditor or ThemeToggle) never re-render when notes update.',
+    pinned: true,
+    archived: false,
+    createdAt: new Date(Date.now() - 86400000 * 2).toISOString(),
+    updatedAt: new Date(Date.now() - 86400000 * 2).toISOString(),
+  },
+  {
+    id: 'note-welcome-2',
+    title: 'Weekly Sprint Goals',
+    content:
+      '1. Verify Lighthouse Accessibility score of 100.\n2. Test inline delete confirmations.\n3. Check persistence across hard reloads.',
+    pinned: false,
+    archived: false,
+    createdAt: new Date(Date.now() - 3600000 * 5).toISOString(),
+    updatedAt: new Date(Date.now() - 3600000 * 5).toISOString(),
+  },
+];
+
+function notesReducer(state: Note[], action: NotesAction): Note[] {
+  const now = new Date().toISOString();
+
+  switch (action.type) {
+    case 'ADD_NOTE': {
+      const newNote: Note = {
+        id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        title: action.payload.title.trim(),
+        content: action.payload.content.trim(),
+        pinned: Boolean(action.payload.pinned),
+        archived: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+      return [newNote, ...state];
+    }
+
+    case 'UPDATE_NOTE': {
+      return state.map((note) =>
+        note.id === action.payload.id
+          ? {
+              ...note,
+              title: action.payload.title.trim(),
+              content: action.payload.content.trim(),
+              updatedAt: now,
+            }
+          : note
+      );
+    }
+
+    case 'REMOVE_NOTE': {
+      return state.filter((note) => note.id !== action.payload.id);
+    }
+
+    case 'TOGGLE_PIN': {
+      return state.map((note) =>
+        note.id === action.payload.id
+          ? {
+              ...note,
+              pinned: !note.pinned,
+              // Pinning an archived note automatically unarchives it
+              archived: !note.pinned ? false : note.archived,
+              updatedAt: now,
+            }
+          : note
+      );
+    }
+
+    case 'TOGGLE_ARCHIVE': {
+      return state.map((note) =>
+        note.id === action.payload.id
+          ? {
+              ...note,
+              archived: !note.archived,
+              // Archiving a pinned note automatically unpins it
+              pinned: !note.archived ? false : note.pinned,
+              updatedAt: now,
+            }
+          : note
+      );
+    }
+
+    default:
+      return state;
+  }
+}
+
+const NotesStateContext = createContext<Note[] | undefined>(undefined);
+const NotesDispatchContext = createContext<React.Dispatch<NotesAction> | undefined>(undefined);
+
+function NotesProvider({ children }: { children: ReactNode }) {
+  const [persistedNotes, setPersistedNotes] = useLocalStorage<Note[]>(
+    'notes-app:items:v1',
+    INITIAL_SAMPLE_NOTES
+  );
+
+  const [notes, dispatch] = useReducer(notesReducer, persistedNotes);
+
+  // Sync reducer state changes back into versioned localStorage
+  useEffect(() => {
+    setPersistedNotes(notes);
+  }, [notes, setPersistedNotes]);
+
+  return (
+    <NotesStateContext.Provider value={notes}>
+      <NotesDispatchContext.Provider value={dispatch}>{children}</NotesDispatchContext.Provider>
+    </NotesStateContext.Provider>
+  );
+}
+
+// Dispatch-only hook (components using only this will NOT re-render on state changes)
+function useNotesDispatch() {
+  const dispatch = useContext(NotesDispatchContext);
+  if (!dispatch) {
+    throw new Error('useNotesDispatch must be used within a NotesProvider');
+  }
+  return dispatch;
+}
+
+// State-only hook
+function useNotesState() {
+  const state = useContext(NotesStateContext);
+  if (!state) {
+    throw new Error('useNotesState must be used within a NotesProvider');
+  }
+  return state;
+}
+
+// Full CRUD hook built on top of split contexts
+function useNotes() {
+  const notes = useNotesState();
+  const dispatch = useNotesDispatch();
+
+  const add = useCallback(
+    (title: string, content: string, pinned = false) => {
+      dispatch({ type: 'ADD_NOTE', payload: { title, content, pinned } });
+    },
+    [dispatch]
+  );
+
+  const update = useCallback(
+    (id: string, title: string, content: string) => {
+      dispatch({ type: 'UPDATE_NOTE', payload: { id, title, content } });
+    },
+    [dispatch]
+  );
+
+  const remove = useCallback(
+    (id: string) => {
+      dispatch({ type: 'REMOVE_NOTE', payload: { id } });
+    },
+    [dispatch]
+  );
+
+  const togglePin = useCallback(
+    (id: string) => {
+      dispatch({ type: 'TOGGLE_PIN', payload: { id } });
+    },
+    [dispatch]
+  );
+
+  const toggleArchive = useCallback(
+    (id: string) => {
+      dispatch({ type: 'TOGGLE_ARCHIVE', payload: { id } });
+    },
+    [dispatch]
+  );
+
+  const notesFor = useCallback(
+    (view: NoteView, searchQuery = '') => {
+      const q = searchQuery.trim().toLowerCase();
+      return notes
+        .filter((note) => {
+          if (view === 'archived') return note.archived;
+          if (view === 'pinned') return note.pinned && !note.archived;
+          return !note.archived; // 'all' shows all non-archived notes
+        })
+        .filter((note) => {
+          if (!q) return true;
+          return (
+            note.title.toLowerCase().includes(q) || note.content.toLowerCase().includes(q)
+          );
+        })
+        .sort((a, b) => {
+          // Keep pinned notes at the top in 'all' view
+          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+          return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+        });
+    },
+    [notes]
+  );
+
+  const counts = useMemo(
+    () => ({
+      all: notes.filter((n) => !n.archived).length,
+      pinned: notes.filter((n) => n.pinned && !n.archived).length,
+      archived: notes.filter((n) => n.archived).length,
+    }),
+    [notes]
+  );
+
+  return {
+    notes,
+    counts,
+    add,
+    update,
+    remove,
+    togglePin,
+    toggleArchive,
+    notesFor,
+  };
+}
+
+// ============================================================================
+// 5. UI COMPONENTS
+// ============================================================================
+
+function Header() {
+  const { theme, toggleTheme } = useTheme();
+
+  return (
+    <header className="sticky top-0 z-20 backdrop-blur-md bg-white/85 dark:bg-slate-950/85 border-b border-slate-200 dark:border-slate-800">
+      <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+        <div className="flex items-center gap-2.5">
+          <div className="p-2 rounded-xl bg-indigo-600 text-white shadow-sm">
+            <StickyNote className="w-5 h-5" aria-hidden="true" />
+          </div>
+          <div>
+            <h1 className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
+              Notes Studio
+            </h1>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={toggleTheme}
+          aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-800 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 cursor-pointer"
+        >
+          {theme === 'dark' ? (
+            <>
+              <Sun className="w-4 h-4 text-amber-400" aria-hidden="true" />
+              <span>Light Mode</span>
+            </>
+          ) : (
+            <>
+              <Moon className="w-4 h-4 text-indigo-600" aria-hidden="true" />
+              <span>Dark Mode</span>
+            </>
+          )}
+        </button>
+      </div>
+    </header>
+  );
+}
+
+interface ViewTabsProps {
+  activeView: NoteView;
+  onSelectView: (view: NoteView) => void;
+  counts: Record<NoteView, number>;
+}
+
+function ViewTabs({ activeView, onSelectView, counts }: ViewTabsProps) {
+  const tabs: { id: NoteView; label: string }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'pinned', label: 'Pinned' },
+    { id: 'archived', label: 'Archived' },
+  ];
+
+  return (
+    <div
+      role="tablist"
+      aria-label="Note views"
+      className="inline-flex p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+    >
+      {tabs.map((tab) => {
+        const isSelected = activeView === tab.id;
+        return (
+          <button
+            key={tab.id}
+            role="tab"
+            id={`tab-${tab.id}`}
+            aria-selected={isSelected}
+            aria-controls={`panel-${tab.id}`}
+            tabIndex={isSelected ? 0 : -1}
+            onClick={() => onSelectView(tab.id)}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 cursor-pointer ${
+              isSelected
+                ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <span>{tab.label}</span>
+            <span
+              className={`px-2 py-0.5 text-xs rounded-full font-semibold ${
+                isSelected
+                  ? 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300'
+                  : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              {counts[tab.id]}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+interface NoteEditorProps {
+  editingNote: Note | null;
+  onCancelEdit: () => void;
+  defaultPinned?: boolean;
+}
+
+/**
+ * Dispatch-only component: uses useNotesDispatch() instead of useNotesState(),
+ * so typing or background note updates do not trigger unnecessary re-renders.
+ * Reset via `key={editingNote?.id ?? 'new'}` when switching notes.
+ */
+function NoteEditor({ editingNote, onCancelEdit, defaultPinned = false }: NoteEditorProps) {
+  const dispatch = useNotesDispatch();
+  const titleId = useId();
+  const contentId = useId();
+  const pinCheckboxId = useId();
+
+  const [title, setTitle] = useState(editingNote?.title ?? '');
+  const [content, setContent] = useState(editingNote?.content ?? '');
+  const [pinned, setPinned] = useState(editingNote?.pinned ?? defaultPinned);
+  const [error, setError] = useState('');
+
+  const isEditing = Boolean(editingNote);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim() && !content.trim()) {
+      setError('Please enter a title or some note content.');
+      return;
+    }
+
+    if (editingNote) {
+      dispatch({
+        type: 'UPDATE_NOTE',
+        payload: {
+          id: editingNote.id,
+          title: title.trim() || 'Untitled Note',
+          content: content.trim(),
+        },
+      });
+      onCancelEdit();
+    } else {
+      dispatch({
+        type: 'ADD_NOTE',
+        payload: {
+          title: title.trim() || 'Untitled Note',
+          content: content.trim(),
+          pinned,
+        },
+      });
+      setTitle('');
+      setContent('');
+      setPinned(defaultPinned);
+      setError('');
+    }
+  };
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      aria-label={isEditing ? 'Edit note form' : 'Create new note form'}
+      className="bg-white dark:bg-slate-900 rounded-2xl p-5 sm:p-6 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4"
+    >
+      <div className="flex items-center justify-between">
+        <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+          {isEditing ? 'Edit Note' : 'Create a New Note'}
+        </h2>
+        {isEditing && (
+          <button
+            type="button"
+            onClick={onCancelEdit}
+            className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" aria-hidden="true" />
+            Cancel Edit
+          </button>
+        )}
+      </div>
+
+      {error && (
+        <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
+          {error}
+        </p>
+      )}
+
+      <div className="space-y-3">
+        <div>
+          <label
+            htmlFor={titleId}
+            className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1"
+          >
+            Title
+          </label>
+          <input
+            id={titleId}
+            type="text"
+            value={title}
+            onChange={(e) => {
+              setTitle(e.target.value);
+              if (error) setError('');
+            }}
+            placeholder="Note title..."
+            className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-2 focus:outline-indigo-500"
+          />
+        </div>
+
+        <div>
+          <label
+            htmlFor={contentId}
+            className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1"
+          >
+            Content
+          </label>
+          <textarea
+            id={contentId}
+            rows={3}
+            value={content}
+            onChange={(e) => {
+              setContent(e.target.value);
+              if (error) setError('');
+            }}
+            placeholder="Write your thoughts, tasks, or ideas..."
+            className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-2 focus:outline-indigo-500 resize-y"
+          />
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+        {!isEditing ? (
+          <label
+            htmlFor={pinCheckboxId}
+            className="inline-flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300 cursor-pointer select-none"
+          >
+            <input
+              id={pinCheckboxId}
+              type="checkbox"
+              checked={pinned}
+              onChange={(e) => setPinned(e.target.checked)}
+              className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            <span>Pin note to top</span>
+          </label>
+        ) : (
+          <span className="text-xs text-slate-400">Editing existing note</span>
+        )}
+
+        <div className="flex items-center gap-2 ml-auto">
+          {isEditing && (
+            <button
+              type="button"
+              onClick={onCancelEdit}
+              className="px-4 py-2 rounded-xl text-sm font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+          )}
+          <button
+            type="submit"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 cursor-pointer"
+          >
+            {isEditing ? (
+              <>
+                <Check className="w-4 h-4" aria-hidden="true" />
+                <span>Save Changes</span>
+              </>
+            ) : (
+              <>
+                <Plus className="w-4 h-4" aria-hidden="true" />
+                <span>Add Note</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
+interface NoteCardProps {
+  note: Note;
+  isBeingEdited: boolean;
+  onEdit: (note: Note) => void;
+  onTogglePin: (id: string) => void;
+  onToggleArchive: (id: string) => void;
+  onRemove: (id: string) => void;
+}
+
+function NoteCard({
+  note,
+  isBeingEdited,
+  onEdit,
+  onTogglePin,
+  onToggleArchive,
+  onRemove,
+}: NoteCardProps) {
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+
+  const formattedDate = useMemo(() => {
+    try {
+      return new Date(note.updatedAt).toLocaleDateString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return '';
+    }
+  }, [note.updatedAt]);
+
+  return (
+    <article
+      className={`group flex flex-col justify-between rounded-2xl p-5 bg-white dark:bg-slate-900 border transition-all ${
+        isBeingEdited
+          ? 'border-indigo-500 ring-2 ring-indigo-500/20'
+          : note.pinned
+          ? 'border-amber-300/80 dark:border-amber-700/60 shadow-xs'
+          : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+      }`}
+    >
+      <div className="space-y-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <h3 className="font-semibold text-base text-slate-900 dark:text-slate-100 leading-snug break-words">
+            {note.title}
+          </h3>
+          {note.pinned && (
+            <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60">
+              <Pin className="w-3 h-3 fill-current" aria-hidden="true" />
+              Pinned
+            </span>
+          )}
+        </div>
+
+        {note.content && (
+          <p className="text-sm text-slate-600 dark:text-slate-300 whitespace-pre-line break-words leading-relaxed">
+            {note.content}
+          </p>
+        )}
+      </div>
+
+      <div className="pt-4 mt-4 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-2">
+        <time
+          dateTime={note.updatedAt}
+          className="text-xs text-slate-500 dark:text-slate-400"
+        >
+          {formattedDate}
+        </time>
+
+        {confirmingDelete ? (
+          <div
+            role="group"
+            aria-label="Confirm note deletion"
+            className="inline-flex items-center gap-1.5"
+          >
+            <span className="text-xs font-medium text-rose-600 dark:text-rose-400 mr-1">
+              Delete?
+            </span>
+            <button
+              type="button"
+              onClick={() => onRemove(note.id)}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition-colors cursor-pointer"
+            >
+              Confirm
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmingDelete(false)}
+              className="px-2.5 py-1 rounded-lg text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => onTogglePin(note.id)}
+              aria-label={note.pinned ? `Unpin ${note.title}` : `Pin ${note.title}`}
+              title={note.pinned ? 'Unpin note' : 'Pin note'}
+              className={`p-2 rounded-lg transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-indigo-500 ${
+                note.pinned
+                  ? 'text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/50'
+                  : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <Pin className="w-4 h-4" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onEdit(note)}
+              aria-label={`Edit ${note.title}`}
+              title="Edit note"
+              className="p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-indigo-500"
+            >
+              <Edit3 className="w-4 h-4" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onToggleArchive(note.id)}
+              aria-label={note.archived ? `Unarchive ${note.title}` : `Archive ${note.title}`}
+              title={note.archived ? 'Restore from archive' : 'Archive note'}
+              className="p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-indigo-500"
+            >
+              {note.archived ? (
+                <RotateCcw className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <Archive className="w-4 h-4" aria-hidden="true" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setConfirmingDelete(true)}
+              aria-label={`Delete ${note.title}`}
+              title="Delete note"
+              className="p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-rose-500"
+            >
+              <Trash2 className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+      </div>
+    </article>
+  );
+}
+
+interface NoteListProps {
+  notes: Note[];
+  activeView: NoteView;
+  searchQuery: string;
+  editingNoteId: string | null;
+  onEdit: (note: Note) => void;
+  onTogglePin: (id: string) => void;
+  onToggleArchive: (id: string) => void;
+  onRemove: (id: string) => void;
+}
+
+function NoteList({
+  notes,
+  activeView,
+  searchQuery,
+  editingNoteId,
+  onEdit,
+  onTogglePin,
+  onToggleArchive,
+  onRemove,
+}: NoteListProps) {
+  if (notes.length === 0) {
+    const emptyMessages: Record<NoteView, { title: string; subtitle: string }> = {
+      all: {
+        title: searchQuery ? 'No matching notes found' : 'No active notes yet',
+        subtitle: searchQuery
+          ? 'Try adjusting your search keywords or switching tabs.'
+          : 'Create your first note using the editor above.',
+      },
+      pinned: {
+        title: searchQuery ? 'No matching pinned notes' : 'No pinned notes',
+        subtitle: 'Pin important notes so they stay easy to find at the top.',
+      },
+      archived: {
+        title: searchQuery ? 'No matching archived notes' : 'Archive is empty',
+        subtitle: 'Notes you archive will appear here safely out of your main workspace.',
+      },
+    };
+
+    const msg = emptyMessages[activeView];
+
+    return (
+      <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-800 p-12 text-center bg-white/50 dark:bg-slate-900/40">
+        <div className="mx-auto w-12 h-12 rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-400 mb-3">
+          <StickyNote className="w-6 h-6" aria-hidden="true" />
+        </div>
+        <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+          {msg.title}
+        </h3>
+        <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
+          {msg.subtitle}
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      {notes.map((note) => (
+        <NoteCard
+          key={note.id}
+          note={note}
+          isBeingEdited={editingNoteId === note.id}
+          onEdit={onEdit}
+          onTogglePin={onTogglePin}
+          onToggleArchive={onToggleArchive}
+          onRemove={onRemove}
+        />
+      ))}
+    </div>
+  );
+}
+
+// ============================================================================
+// 6. MAIN WORKSPACE & ROOT APP
+// ============================================================================
+
+function NotesWorkspace() {
+  const [activeView, setActiveView] = useLocalStorage<NoteView>('notes-app:view:v1', 'all');
+  const [editingNote, setEditingNote] = useState<Note | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const searchInputId = useId();
+
+  const { counts, remove, togglePin, toggleArchive, notesFor } = useNotes();
+
+  const visibleNotes = useMemo(
+    () => notesFor(activeView, searchQuery),
+    [notesFor, activeView, searchQuery]
+  );
+
+  const handleEdit = useCallback((note: Note) => {
+    setEditingNote(note);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingNote(null);
+  }, []);
+
+  const handleRemove = useCallback(
+    (id: string) => {
+      if (editingNote?.id === id) {
+        setEditingNote(null);
+      }
+      remove(id);
+    },
+    [editingNote, remove]
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
+      <Header />
+
+      <main className="max-w-5xl mx-auto px-4 sm:px-6 py-8 space-y-8">
+        {/* Key resets NoteEditor state cleanly whenever switching between notes */}
+        <NoteEditor
+          key={editingNote ? editingNote.id : `new-${activeView}`}
+          editingNote={editingNote}
+          onCancelEdit={handleCancelEdit}
+          defaultPinned={activeView === 'pinned'}
+        />
+
+        <section aria-label="Notes browser" className="space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <ViewTabs
+              activeView={activeView}
+              onSelectView={setActiveView}
+              counts={counts}
+            />
+
+            <div className="relative w-full sm:w-64">
+              <label htmlFor={searchInputId} className="sr-only">
+                Search notes
+              </label>
+              <Search
+                className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                id={searchInputId}
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search notes..."
+                className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-2 focus:outline-indigo-500"
+              />
+            </div>
+          </div>
+
+          <div
+            role="tabpanel"
+            id={`panel-${activeView}`}
+            aria-labelledby={`tab-${activeView}`}
+          >
+            <NoteList
+              notes={visibleNotes}
+              activeView={activeView}
+              searchQuery={searchQuery}
+              editingNoteId={editingNote?.id ?? null}
+              onEdit={handleEdit}
+              onTogglePin={togglePin}
+              onToggleArchive={toggleArchive}
+              onRemove={handleRemove}
+            />
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ThemeProvider>
+      <NotesProvider>
+        <NotesWorkspace />
+      </NotesProvider>
+    </ThemeProvider>
+  );
+}
+```
